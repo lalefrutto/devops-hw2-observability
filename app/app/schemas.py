@@ -8,6 +8,7 @@ class TaskType(str, Enum):
     short = "short"
     medium = "medium"
     long = "long"
+    flaky = "flaky"
 
 
 class TaskBase(BaseModel):

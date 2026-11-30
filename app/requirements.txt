@@ -1,8 +1,17 @@
 uvicorn~=0.20.0
 fastapi~=0.92.0
-celery~=5.2.7
-redis~=4.5.1
-importlib-metadata==4.13.0 # v5.0.0 remove deprecated endpoint
+# celery 5.2 needed importlib-metadata<5 (old pin), which conflicts with OpenTelemetry; 5.5 is compatible
+celery~=5.5.0
+redis~=5.2.0
 sqlalchemy~=2.0.15
 psycopg2-binary~=2.9.6
 sqlalchemy-utils~=0.41.1
+
+# OpenTelemetry: SDK + OTLP exporter + auto-instrumentation
+opentelemetry-sdk==1.45.2
+opentelemetry-exporter-otlp-proto-grpc==1.45.2
+opentelemetry-instrumentation-fastapi==0.66b2
+opentelemetry-instrumentation-celery==0.66b2
+opentelemetry-instrumentation-sqlalchemy==0.66b2
+opentelemetry-instrumentation-redis==0.66b2
+opentelemetry-instrumentation-logging==0.66b2
