@@ -1,0 +1,19 @@
+global:
+  scrape_interval: 10s
+  evaluation_interval: 10s
+
+scrape_configs:
+  # application metrics, converted from OTLP by the collector (job = service.name, instance = service.instance.id)
+  - job_name: otel-collector-app-metrics
+    honor_labels: true
+    static_configs:
+      - targets: ["otel-collector:8889"]
+
+  # internal metrics of the collector itself (accepted / dropped spans, logs, metric points)
+  - job_name: otel-collector
+    static_configs:
+      - targets: ["otel-collector:8888"]
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

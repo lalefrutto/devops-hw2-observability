@@ -1,62 +1,67 @@
-version: '3'
+# FastAPI + Celery + Postgres app with a full observability stack:
+#   app --OTLP--> otel-collector --> Jaeger (traces), Prometheus (metrics), Loki (logs) --> Grafana
+x-app-env: &app-env
+  BROKER_URL: redis://redis:6379/0
+  RESULT_BACKEND: redis://redis:6379/0
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+  OTEL_EXPORTER_OTLP_INSECURE: "true"
+  # stable HTTP semantic conventions: http.server.request.duration in seconds
+  OTEL_SEMCONV_STABILITY_OPT_IN: http
+  APP_VERSION: "1.1.0"
+  DEPLOY_ENV: docker-compose
+
 services:
+  # ------------------------------------------------------------------ application
   web:
-    build:
-      context: ./app
-      dockerfile: Dockerfile.dev
+    build: ./app
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
     ports:
       - 8000:8000
-    command: uvicorn app.main:app --host 0.0.0.0 --reload
-    working_dir:
-      /app
-    volumes:
-      - ./app:/app # for development mode
-    environment:
-      - BROKER_URL=redis://redis:6379/0
-      - RESULT_BACKEND=redis://redis:6379/0 # ref: `POSTGRES_DB`
+    environment: *app-env
     depends_on:
-      - worker
-      - db
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      otel-collector:
+        condition: service_started
+    restart: unless-stopped
+
+  worker:
+    build: ./app
+    command: celery --app app.tasks:app worker --loglevel=info --concurrency=4
+    environment: *app-env
+    depends_on:
+      - redis
+      - otel-collector
+    restart: unless-stopped
 
   db:
-    image: postgres
+    image: postgres:17
     restart: always
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: example
       POSTGRES_DB: db # Created database
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      retries: 10
     networks:
       default:
         aliases:
           - postgresserver
 
-  worker:
-    build:
-      context: ./app
-      dockerfile: Dockerfile.dev
-    command: celery --app app.tasks:app worker --loglevel=info --logfile=logs/celery.log
-    working_dir:
-      /app
-    volumes:
-      - ./app:/app # for development mode
-    environment:
-      - BROKER_URL=redis://redis:6379/0
-      - RESULT_BACKEND=redis://redis:6379/0
-    depends_on:
-      - redis
-
   redis:
-    image: redis
-    ports:
-      - 6379:6379
+    image: redis:7-alpine
 
   flower:
-    image: mher/flower
+    image: mher/flower:2.0
     ports:
       - 5566:5555
     environment:
-      - BROKER_URL=redis://redis:6379/0
-      - RESULT_BACKEND=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
     command: celery flower
     depends_on:
       - redis
@@ -67,16 +72,80 @@ services:
     ports:
       - 8080:8080
 
-  # my-website:
-  #   build:
-  #     context: ./my-website
-  #     dockerfile: Dockerfile.dev
-  #   ports:
-  #     - 3000:3000
-  #   working_dir:
-  #     /app
-  #   command: npm run start -- --host 0.0.0.0
-  #   volumes:
-  #     - ./my-website:/app
-  #     - /app/node_modules # exclude folder
-  #     - /app/.docusaurus # exclude folder
+  # synthetic users: submit tasks and poll their status
+  loadgen:
+    image: python:3.12-alpine
+    command: python /loadgen/loadgen.py
+    volumes:
+      - ./loadgen:/loadgen:ro
+    environment:
+      API_URL: http://web:8000
+      PAUSE_SECONDS: "3"
+    depends_on:
+      - web
+    restart: unless-stopped
+
+  # ------------------------------------------------------------------ observability
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.166.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./observability/otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - 4317:4317 # OTLP gRPC
+      - 4318:4318 # OTLP HTTP
+    depends_on:
+      - jaeger
+      - loki
+    restart: unless-stopped
+
+  jaeger:
+    # 2.20 is the last release with the classic /api/services, /api/traces HTTP API used by the
+    # Grafana Jaeger datasource (2.21 removed it in favour of /api/v3)
+    image: jaegertracing/jaeger:2.20.0
+    ports:
+      - 16686:16686 # UI
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --enable-feature=exemplar-storage
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - 9090:9090
+
+  loki:
+    image: grafana/loki:3.7.11
+    command: -config.file=/etc/loki/local-config.yaml
+    ports:
+      - 3100:3100
+    volumes:
+      - loki-data:/loki
+
+  grafana:
+    image: grafana/grafana:13.3.2
+    ports:
+      - 3000:3000
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      # local demo: open without login
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/app-overview.json
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - prometheus
+      - loki
+      - jaeger
+
+volumes:
+  prometheus-data:
+  loki-data:
+  grafana-data:
